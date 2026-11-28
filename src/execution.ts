@@ -45,10 +45,23 @@ const BUY_DISCRIMINATOR  = Buffer.from([102, 6, 61, 18, 1, 218, 235, 234]);
 const SELL_DISCRIMINATOR = Buffer.from([51, 230, 133, 164, 1, 127, 131, 173]);
 
 export class LowLatencyExecutionEngine {
-  // Default to Jupiter's current lite-api endpoint. The old quote-api.jup.ag/v6
-  // has been deprecated and can return quotes that build txs referencing stale
-  // routes, which leaders silently reject — producing signatures that never land.
-  private jupiterUrl = process.env.QUICKNODE_JUPITER_URL || 'https://lite-api.jup.ag/swap/v1';
+  // ── Jupiter host failover ──
+  // One hard-coded host is a single point of failure. QuickNode retired its free
+  // Swap API tier (/quote is paid-only now) and lite-api.jup.ag is deprecated and
+  // progressively restricted — either answers 403 and kills every auto-buy with no
+  // usable error. Try each configured host in order, fall through on an
+  // auth/rate-limit/5xx reply, and report the real status + body if all refuse.
+  // Order is unchanged for a working deploy: whatever is configured is still first.
+  private jupiterHosts: string[] = [
+    process.env.QUICKNODE_JUPITER_URL,
+    process.env.JUPITER_API_URL,
+    'https://api.jup.ag/swap/v1',
+    'https://lite-api.jup.ag/swap/v1',
+  ]
+    .filter((u): u is string => typeof u === 'string' && u.trim().length > 0)
+    .map(u => u.trim().replace(/\/+$/, ''))
+    .filter((u, i, arr) => arr.indexOf(u) === i);
+
   private wallet: Keypair | null = null;
 
   // ── RPC failover state ──
@@ -102,6 +115,63 @@ export class LowLatencyExecutionEngine {
   public getWalletKeypair(): Keypair {
     if (!this.wallet) throw new Error('No wallet loaded');
     return this.wallet;
+  }
+
+  // ── A QuickNode URL embeds a secret token in its path. These strings end up in
+  // a Telegram message, so only ever surface the hostname. ──
+  private hostLabel(host: string): string {
+    try { return new URL(host).hostname; } catch { return 'jupiter'; }
+  }
+
+  // Optional: does nothing at all unless JUPITER_API_KEY is set.
+  private jupiterHeaders(host: string): Record<string, string> {
+    const key = process.env.JUPITER_API_KEY?.trim();
+    // QuickNode authenticates via the URL token, not x-api-key.
+    if (!key || /quiknode|quicknode/i.test(host)) return {};
+    return { 'x-api-key': key };
+  }
+
+  // 401/403 = not entitled on this host, 404 = wrong path for this host,
+  // 429 = throttled, 5xx = host down. All of them mean "try the next host";
+  // anything else is a genuine request error worth surfacing immediately.
+  private isFailoverStatus(s?: number): boolean {
+    return s === 401 || s === 403 || s === 404 || s === 429 || (typeof s === 'number' && s >= 500);
+  }
+
+  // ── Single entry point for every Jupiter call, buy and sell alike. Walks the
+  // host list and throws an error that names the stage, host, status and body. ──
+  private async jupiter(path: '/quote' | '/swap', opts: { params?: any; body?: any }): Promise<any> {
+    if (this.jupiterHosts.length === 0) throw new Error('No Jupiter host configured');
+
+    let lastStatus: number | undefined;
+    let lastHost = this.jupiterHosts[0];
+    let lastBody = '';
+
+    for (const host of this.jupiterHosts) {
+      try {
+        const cfg = { params: opts.params, headers: this.jupiterHeaders(host), timeout: 8000 };
+        const res = opts.body
+          ? await this.client.post(`${host}${path}`, opts.body, cfg)
+          : await this.client.get(`${host}${path}`, cfg);
+        if (host !== this.jupiterHosts[0]) {
+          console.log(`↩️ Jupiter ${path} served by fallback host ${this.hostLabel(host)}`);
+        }
+        return res.data;
+      } catch (e: any) {
+        lastHost = host;
+        lastStatus = e.response?.status;
+        lastBody = (typeof e.response?.data === 'string'
+          ? e.response.data
+          : JSON.stringify(e.response?.data ?? e.message ?? '')).slice(0, 200);
+        console.log(`⚠️ Jupiter ${path} ${this.hostLabel(host)} → HTTP ${lastStatus ?? 'network'}: ${lastBody}`);
+        if (this.isFailoverStatus(lastStatus)) continue;
+        throw new Error(`Jupiter ${path} failed on ${this.hostLabel(host)} — HTTP ${lastStatus ?? 'network'}: ${lastBody}`);
+      }
+    }
+
+    throw new Error(
+      `Jupiter ${path} refused by all ${this.jupiterHosts.length} host(s) — last ${this.hostLabel(lastHost)} HTTP ${lastStatus ?? 'network'}: ${lastBody}`
+    );
   }
 
   // ── Derive bonding curve PDA for a pump.fun token ──
@@ -329,7 +399,7 @@ export class LowLatencyExecutionEngine {
     const targetOutputMint = direction === 'BUY' ? outputMint : wsolMint;
     const computedUnits = Math.floor(solAmount * 1_000_000_000);
 
-    const quoteRes = await this.client.get(`${this.jupiterUrl}/quote`, {
+    const quote = await this.jupiter('/quote', {
       params: {
         inputMint,
         outputMint: targetOutputMint,
@@ -337,32 +407,36 @@ export class LowLatencyExecutionEngine {
         slippageBps,
         onlyDirectRoutes: false,
         dynamicSlippage: true
-      },
-      timeout: 8000
+      }
     });
 
     // ── Trade protection: refuse to route into a pool so thin the trade itself moves
     // the price past our tolerance — this is the classic setup for a sandwich attack ──
-    const priceImpactPct = parseFloat(quoteRes.data?.priceImpactPct || '0') * 100;
+    const priceImpactPct = parseFloat(quote?.priceImpactPct || '0') * 100;
     if (priceImpactPct > this.MAX_PRICE_IMPACT_PCT) {
       throw new Error(
         `Price impact too high: ${priceImpactPct.toFixed(2)}% (max ${this.MAX_PRICE_IMPACT_PCT}%) — thin liquidity, aborting trade`
       );
     }
 
-    const swapTxRes = await this.client.post(`${this.jupiterUrl}/swap`, {
-      quoteResponse: quoteRes.data,
-      userPublicKey: this.wallet!.publicKey.toBase58(),
-      wrapAndUnwrapSol: true,
-      prioritizationFeeLamports: {
-        priorityLevelWithMaxLamports: {
-          maxLamports: 3000000,
-          priorityLevel: "veryHigh"
+    const swapData = await this.jupiter('/swap', {
+      body: {
+        quoteResponse: quote,
+        userPublicKey: this.wallet!.publicKey.toBase58(),
+        wrapAndUnwrapSol: true,
+        prioritizationFeeLamports: {
+          priorityLevelWithMaxLamports: {
+            maxLamports: 3000000,
+            priorityLevel: "veryHigh"
+          }
         }
       }
-    }, { timeout: 8000 });
+    });
 
-    const swapBuffer = Buffer.from(swapTxRes.data.swapTransaction, 'base64');
+    if (!swapData?.swapTransaction) {
+      throw new Error(`Jupiter returned no swapTransaction: ${JSON.stringify(swapData).slice(0, 160)}`);
+    }
+    const swapBuffer = Buffer.from(swapData.swapTransaction, 'base64');
     return VersionedTransaction.deserialize(swapBuffer);
   }
 
@@ -408,7 +482,7 @@ export class LowLatencyExecutionEngine {
 
     const wsolMint = 'So11111111111111111111111111111111111111112';
 
-    const quoteRes = await this.client.get(`${this.jupiterUrl}/quote`, {
+    const quote = await this.jupiter('/quote', {
       params: {
         inputMint: mint,
         outputMint: wsolMint,
@@ -416,31 +490,35 @@ export class LowLatencyExecutionEngine {
         slippageBps,
         onlyDirectRoutes: false,
         dynamicSlippage: true
-      },
-      timeout: 8000
+      }
     });
 
     // ── Same thin-liquidity protection as the buy side ──
-    const priceImpactPct = parseFloat(quoteRes.data?.priceImpactPct || '0') * 100;
+    const priceImpactPct = parseFloat(quote?.priceImpactPct || '0') * 100;
     if (priceImpactPct > this.MAX_PRICE_IMPACT_PCT) {
       throw new Error(
         `Price impact too high: ${priceImpactPct.toFixed(2)}% (max ${this.MAX_PRICE_IMPACT_PCT}%) — thin liquidity, aborting sell`
       );
     }
 
-    const swapTxRes = await this.client.post(`${this.jupiterUrl}/swap`, {
-      quoteResponse: quoteRes.data,
-      userPublicKey: this.wallet.publicKey.toBase58(),
-      wrapAndUnwrapSol: true,
-      prioritizationFeeLamports: {
-        priorityLevelWithMaxLamports: {
-          maxLamports: 3000000,
-          priorityLevel: "veryHigh"
+    const swapData = await this.jupiter('/swap', {
+      body: {
+        quoteResponse: quote,
+        userPublicKey: this.wallet.publicKey.toBase58(),
+        wrapAndUnwrapSol: true,
+        prioritizationFeeLamports: {
+          priorityLevelWithMaxLamports: {
+            maxLamports: 3000000,
+            priorityLevel: "veryHigh"
+          }
         }
       }
-    }, { timeout: 8000 });
+    });
 
-    const swapBuffer = Buffer.from(swapTxRes.data.swapTransaction, 'base64');
+    if (!swapData?.swapTransaction) {
+      throw new Error(`Jupiter returned no swapTransaction: ${JSON.stringify(swapData).slice(0, 160)}`);
+    }
+    const swapBuffer = Buffer.from(swapData.swapTransaction, 'base64');
     return VersionedTransaction.deserialize(swapBuffer);
   }
 
