@@ -269,6 +269,20 @@ function escapeText(text: string): string {
   return String(text).replace(/[_*[\]()~`>#+\-=|{}.!]/g, '\\$&');
 }
 
+// ── axios collapses every HTTP failure into "Request failed with status code NNN",
+// which carries no URL, no stage and no body. The deploy logs hold the detail, but
+// Telegram is the only surface actually being watched — so put the real status and
+// the provider's own reason there. Errors thrown by execution.ts already carry
+// their own context, so those pass through untouched. ──
+function describeExecError(e: any): string {
+  const status = e?.response?.status;
+  if (!status) return e?.message || 'unknown error';
+  const body = typeof e.response?.data === 'string'
+    ? e.response.data
+    : JSON.stringify(e.response?.data ?? {});
+  return `HTTP ${status} — ${body.slice(0, 160)}`;
+}
+
 function getDynamicMode(score: number): string {
   if (score >= 90) return '⚡ HIGH\\_POTENTIAL\\_RUNNER';
   if (score >= 80) return '⚡ STRONG\\_SIGNAL';
@@ -490,7 +504,7 @@ async function monitorPositions() {
               console.log(`❌ Delayed entry buy failed for ${pending.ticker}: ${result.error || 'unknown error'}`);
             }
           } catch (e: any) {
-            console.log(`❌ Delayed entry error for ${pending.ticker}: ${e.message}`);
+            console.log(`❌ Delayed entry error for ${pending.ticker}: ${describeExecError(e)}`);
           }
         }
       }
@@ -575,7 +589,7 @@ async function monitorPositions() {
             sellTx.sign([executor.getWalletKeypair()]);
             sellResult = await executor.executeSwap(sellTx);
           } catch (e: any) {
-            sellResult = { success: false, error: e.message };
+            sellResult = { success: false, error: describeExecError(e) };
           }
 
           if (!sellResult.success) {
@@ -638,7 +652,7 @@ async function monitorPositions() {
             sellTx.sign([executor.getWalletKeypair()]);
             sellResult = await executor.executeSwap(sellTx);
           } catch (e: any) {
-            sellResult = { success: false, error: e.message };
+            sellResult = { success: false, error: describeExecError(e) };
           }
 
           if (!sellResult.success) {
@@ -1045,10 +1059,10 @@ async function scan() {
               }
             } catch (execErr: any) {
               console.log("🔥 AUTO-BUY REJECTION REASON:", JSON.stringify(execErr.response?.data || execErr.message));
-              const isNetworkErr = execErr.message?.includes('ENOTFOUND') || execErr.message?.includes('ECONNREFUSED');
+              const isNetworkErr = /ENOTFOUND|ECONNREFUSED|ECONNRESET|ETIMEDOUT|EAI_AGAIN/.test(execErr.message || '');
               executionState = isNetworkErr
                 ? `⏸ Execution Paused: Jupiter unreachable on free tier`
-                : `❌ Execution Blocked: ${escapeText(execErr.message)}`;
+                : `❌ Execution Blocked: ${escapeText(describeExecError(execErr))}`;
             }
           }
         } else {
